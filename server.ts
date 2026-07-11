@@ -3,7 +3,6 @@ import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, Type } from "@google/genai";
-import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -19,7 +18,11 @@ app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ limit: "25mb", extended: true }));
 
 // Database File Path
-const DB_PATH = path.join(__dirname, "transactions.json");
+// Vercel functions can only write to the temporary directory. This keeps the
+// demo API functional on Vercel while preserving the project file locally.
+const DB_PATH = process.env.VERCEL
+  ? path.join(process.env.TMPDIR || "/tmp", "auto-ledger-transactions.json")
+  : path.join(__dirname, "transactions.json");
 
 // Default initial seed transactions
 const DEFAULT_TRANSACTIONS = [
@@ -321,6 +324,7 @@ app.post("/api/parse-receipt", async (req, res) => {
 // Configure Vite middleware for dev or static server for production
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -339,4 +343,10 @@ async function startServer() {
   });
 }
 
-startServer();
+// Vercel imports the Express app as a serverless function. The standalone
+// listener is only needed for local development and traditional Node hosting.
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export default app;
