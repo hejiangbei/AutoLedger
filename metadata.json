@@ -1,0 +1,6 @@
+{
+  "name": "AutoLedger",
+  "description": "基于 Gemini AI 的全自动智能记账应用，支持短信通知自动解析、账单图片一键扫描、智能多维消费图表与预算看板，为您打造免手动的无感记账体验。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
