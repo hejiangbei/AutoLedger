@@ -39,28 +39,51 @@ async function bodyOf(req: any) {
   try { return JSON.parse(raw); } catch { return {}; }
 }
 
-function parseNotification(text: string): Transaction {
-  const amountMatch = text.match(/(?:¥|￥|人民币)?\s*(\d+(?:\.\d{1,2})?)\s*元?/);
-  if (!amountMatch) throw new Error("未识别到交易金额");
-  const income = /收入|入账|转入|工资|退款|收款/.test(text);
-  const category = /餐|外卖|咖啡|茶|美团/.test(text) ? "餐饮"
-    : /地铁|公交|打车|滴滴|加油/.test(text) ? "交通"
-    : /电影|游戏|门票|会员/.test(text) ? "娱乐"
-    : /房租|房贷|物业/.test(text) ? "住房"
-    : /药|医院|医疗/.test(text) ? "医疗"
-    : /淘宝|京东|购物|超市/.test(text) ? "购物" : "其它";
-  const knownVendor = ["美团外卖", "美团", "滴滴出行", "淘宝", "京东", "星巴克", "麦当劳", "喜茶"]
-    .find((name) => text.includes(name));
+const transactionSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    date: { type: "string", description: "交易日期，格式 YYYY-MM-DD" },
+    amount: { type: "number", description: "交易金额，单位元，必须大于 0" },
+    type: { type: "string", enum: ["expense", "income"] },
+    category: { type: "string", enum: ["餐饮", "交通", "购物", "娱乐", "水电物业", "医疗", "住房", "其它"] },
+    vendor: { type: "string", description: "商户或交易对方" },
+    remark: { type: "string", description: "简短中文备注" }
+  },
+  required: ["date", "amount", "type", "category", "vendor", "remark"]
+};
+
+async function analyzeWithOpenAI(content: Array<Record<string, string>>) {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) throw new Error("OPENAI_API_KEY 未配置");
+  const response = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: process.env.OPENAI_MODEL || "gpt-5.4-mini",
+      instructions: "你是中文智能记账助手。准确提取一笔交易；无法判断的分类用其它，无法识别商户时用未识别商户。",
+      input: [{ role: "user", content }],
+      text: { format: { type: "json_schema", name: "transaction", strict: true, schema: transactionSchema } }
+    })
+  });
+  const result: any = await response.json();
+  if (!response.ok) throw new Error(result?.error?.message || "OpenAI API 调用失败");
+  const outputText = result.output_text || result.output?.flatMap((item: any) => item.content || []).find((item: any) => item.type === "output_text")?.text;
+  if (!outputText) throw new Error("OpenAI 未返回可解析结果");
+  return JSON.parse(outputText);
+}
+
+function asTransaction(parsed: any, source: "sms" | "receipt", rawText?: string): Transaction {
   return {
     id: `t_${Date.now()}${Math.random().toString(36).slice(2, 6)}`,
-    date: new Date().toISOString().slice(0, 10),
-    amount: Number(amountMatch[1]),
-    type: income ? "income" : "expense",
-    category,
-    vendor: knownVendor || "未识别商户",
-    source: "sms",
-    remark: "通知自动解析",
-    rawText: text
+    date: parsed.date,
+    amount: Number(parsed.amount),
+    type: parsed.type,
+    category: parsed.category,
+    vendor: parsed.vendor,
+    source,
+    remark: parsed.remark,
+    ...(rawText ? { rawText } : {})
   };
 }
 
@@ -103,16 +126,28 @@ export default async function handler(req: any, res: any) {
   if (path.endsWith("/api/parse-auto") && method === "POST") {
     if (!body.text || typeof body.text !== "string") return json(res, 400, { error: "请输入短信或通知内容" });
     try {
-      const tx = parseNotification(body.text);
+      const parsed = await analyzeWithOpenAI([{ type: "input_text", text: `请解析这条交易通知：${body.text}` }]);
+      const tx = asTransaction(parsed, "sms", body.text);
       transactions.unshift(tx);
       return json(res, 200, { success: true, transaction: tx });
     } catch (error: any) {
-      return json(res, 422, { error: error.message });
+      return json(res, 502, { error: error.message || "OpenAI 解析失败" });
     }
   }
 
   if (path.endsWith("/api/parse-receipt") && method === "POST") {
-    return json(res, 503, { error: "小票 AI 识别服务尚未配置，请先使用手动记账" });
+    if (!body.imageBase64 || !body.mimeType) return json(res, 400, { error: "缺少小票图片或图片类型" });
+    try {
+      const parsed = await analyzeWithOpenAI([
+        { type: "input_text", text: "请识别这张小票或支付凭证中的交易信息。" },
+        { type: "input_image", image_url: `data:${body.mimeType};base64,${body.imageBase64}` }
+      ]);
+      const tx = asTransaction(parsed, "receipt");
+      transactions.unshift(tx);
+      return json(res, 200, { success: true, transaction: tx });
+    } catch (error: any) {
+      return json(res, 502, { error: error.message || "OpenAI 小票识别失败" });
+    }
   }
 
   return json(res, 404, { error: "接口不存在" });
