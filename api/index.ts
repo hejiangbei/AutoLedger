@@ -53,24 +53,32 @@ const transactionSchema = {
   required: ["date", "amount", "type", "category", "vendor", "remark"]
 };
 
-async function analyzeWithOpenAI(content: Array<Record<string, string>>) {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error("OPENAI_API_KEY 未配置");
-  const response = await fetch("https://api.openai.com/v1/responses", {
+async function analyzeWithDoubao(content: Array<Record<string, any>>) {
+  const apiKey = process.env.ARK_API_KEY;
+  const model = process.env.ARK_MODEL;
+  if (!apiKey) throw new Error("ARK_API_KEY 未配置");
+  if (!model) throw new Error("ARK_MODEL 未配置，请填写豆包模型 ID 或推理接入点 ID");
+  const response = await fetch(process.env.ARK_BASE_URL || "https://ark.cn-beijing.volces.com/api/v3/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: process.env.OPENAI_MODEL || "gpt-5.4-mini",
-      instructions: "你是中文智能记账助手。准确提取一笔交易；无法判断的分类用其它，无法识别商户时用未识别商户。",
-      input: [{ role: "user", content }],
-      text: { format: { type: "json_schema", name: "transaction", strict: true, schema: transactionSchema } }
+      model,
+      messages: [
+        {
+          role: "system",
+          content: `你是中文智能记账助手。准确提取一笔交易，只返回符合以下 JSON Schema 的 JSON，不要使用 Markdown：${JSON.stringify(transactionSchema)}`
+        },
+        { role: "user", content }
+      ],
+      temperature: 0.1
     })
   });
   const result: any = await response.json();
-  if (!response.ok) throw new Error(result?.error?.message || "OpenAI API 调用失败");
-  const outputText = result.output_text || result.output?.flatMap((item: any) => item.content || []).find((item: any) => item.type === "output_text")?.text;
-  if (!outputText) throw new Error("OpenAI 未返回可解析结果");
-  return JSON.parse(outputText);
+  if (!response.ok) throw new Error(result?.error?.message || "豆包 API 调用失败");
+  const outputText = result?.choices?.[0]?.message?.content;
+  if (!outputText) throw new Error("豆包未返回可解析结果");
+  const cleaned = String(outputText).replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  return JSON.parse(cleaned);
 }
 
 function asTransaction(parsed: any, source: "sms" | "receipt", rawText?: string): Transaction {
@@ -126,27 +134,27 @@ export default async function handler(req: any, res: any) {
   if (path.endsWith("/api/parse-auto") && method === "POST") {
     if (!body.text || typeof body.text !== "string") return json(res, 400, { error: "请输入短信或通知内容" });
     try {
-      const parsed = await analyzeWithOpenAI([{ type: "input_text", text: `请解析这条交易通知：${body.text}` }]);
+      const parsed = await analyzeWithDoubao([{ type: "text", text: `请解析这条交易通知：${body.text}` }]);
       const tx = asTransaction(parsed, "sms", body.text);
       transactions.unshift(tx);
       return json(res, 200, { success: true, transaction: tx });
     } catch (error: any) {
-      return json(res, 502, { error: error.message || "OpenAI 解析失败" });
+      return json(res, 502, { error: error.message || "豆包解析失败" });
     }
   }
 
   if (path.endsWith("/api/parse-receipt") && method === "POST") {
     if (!body.imageBase64 || !body.mimeType) return json(res, 400, { error: "缺少小票图片或图片类型" });
     try {
-      const parsed = await analyzeWithOpenAI([
-        { type: "input_text", text: "请识别这张小票或支付凭证中的交易信息。" },
-        { type: "input_image", image_url: `data:${body.mimeType};base64,${body.imageBase64}` }
+      const parsed = await analyzeWithDoubao([
+        { type: "text", text: "请识别这张小票或支付凭证中的交易信息。" },
+        { type: "image_url", image_url: { url: `data:${body.mimeType};base64,${body.imageBase64}` } }
       ]);
       const tx = asTransaction(parsed, "receipt");
       transactions.unshift(tx);
       return json(res, 200, { success: true, transaction: tx });
     } catch (error: any) {
-      return json(res, 502, { error: error.message || "OpenAI 小票识别失败" });
+      return json(res, 502, { error: error.message || "豆包小票识别失败" });
     }
   }
 
