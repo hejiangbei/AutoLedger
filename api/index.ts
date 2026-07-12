@@ -55,9 +55,8 @@ const transactionSchema = {
 
 async function analyzeWithDoubao(content: Array<Record<string, any>>) {
   const apiKey = process.env.ARK_API_KEY;
-  const model = process.env.ARK_MODEL;
+  const model = process.env.ARK_MODEL || "doubao-seed-2-1-turbo-260628";
   if (!apiKey) throw new Error("ARK_API_KEY 未配置");
-  if (!model) throw new Error("ARK_MODEL 未配置，请填写豆包模型 ID 或推理接入点 ID");
   const response = await fetch(process.env.ARK_BASE_URL || "https://ark.cn-beijing.volces.com/api/v3/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
