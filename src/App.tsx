@@ -1,223 +1,115 @@
-import { useState, useEffect } from "react";
-import { motion } from "motion/react";
-import { Wallet, RefreshCw, Smartphone, Camera, Calendar, ShieldCheck, Sparkles, TrendingUp, Info } from "lucide-react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
+import { BellRing, Camera, Check, ChevronRight, LoaderCircle, MessageSquareText, Plus, Settings2, Sparkles, WalletCards } from "lucide-react";
 import { Transaction } from "./types";
-import IntakePortal from "./components/IntakePortal";
-import Analytics from "./components/Analytics";
-import TransactionList from "./components/TransactionList";
+
+const money = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY", maximumFractionDigits: 0 });
+const sourceLabel = { sms: "消息识别", receipt: "票据识别", manual: "手动记账" } as const;
+const demoMessage = "微信支付：您于2026年7月12日在星巴克消费38.00元";
 
 export default function App() {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(true);
-  const [isResetting, setIsResetting] = useState(false);
+  const [message, setMessage] = useState(demoMessage);
+  const [parsing, setParsing] = useState(false);
+  const [notice, setNotice] = useState("短信与微信支付消息可自动识别");
+  const [budget, setBudget] = useState(() => Number(localStorage.getItem("monthly-budget")) || 6000);
+  const [budgetOpen, setBudgetOpen] = useState(false);
 
-  // Fetch transactions from server on load
   const loadTransactions = async () => {
     try {
       const response = await fetch("/api/transactions");
-      if (response.ok) {
-        const data = await response.json();
-        setTransactions(data);
-      }
-    } catch (err) {
-      console.error("Failed to load transactions:", err);
-    } finally {
-      setLoading(false);
-    }
+      if (response.ok) setTransactions(await response.json());
+    } finally { setLoading(false); }
   };
 
-  useEffect(() => {
-    loadTransactions();
-  }, []);
+  useEffect(() => { loadTransactions(); }, []);
 
-  // Handle addition of transaction
-  const handleTransactionAdded = (newTx: Transaction) => {
-    setTransactions((prev) => [newTx, ...prev]);
-  };
+  const addTransaction = (tx: Transaction) => setTransactions((items) => [tx, ...items.filter((item) => item.id !== tx.id)]);
 
-  // Handle deletion of transaction
-  const handleDeleteTransaction = async (id: string) => {
+  const parseMessage = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!message.trim()) return;
+    setParsing(true);
+    setNotice("正在识别金额、商户和分类…");
     try {
-      const response = await fetch(`/api/transactions/${id}`, {
-        method: "DELETE",
-      });
-      if (response.ok) {
-        setTransactions((prev) => prev.filter((tx) => tx.id !== id));
-      }
-    } catch (err) {
-      console.error("Failed to delete transaction:", err);
-    }
+      const response = await fetch("/api/parse-auto", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: message }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "识别失败");
+      addTransaction(result.transaction);
+      setNotice(`已自动记账：${result.transaction.vendor} ${money.format(result.transaction.amount)}`);
+    } catch (error) { setNotice(error instanceof Error ? error.message : "识别失败，请稍后重试"); }
+    finally { setParsing(false); }
   };
 
-  // Handle update of transaction
-  const handleUpdateTransaction = async (id: string, updatedData: Partial<Transaction>) => {
+  const scanReceipt = async (file?: File) => {
+    if (!file) return;
+    setParsing(true);
+    setNotice("正在读取票据…");
     try {
-      const response = await fetch(`/api/transactions/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updatedData),
-      });
-      if (response.ok) {
-        const updatedTx = await response.json();
-        setTransactions((prev) =>
-          prev.map((tx) => (tx.id === id ? { ...tx, ...updatedTx } : tx))
-        );
-      }
-    } catch (err) {
-      console.error("Failed to update transaction:", err);
-    }
+      const base64 = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = reject; reader.readAsDataURL(file); });
+      const response = await fetch("/api/parse-receipt", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ imageBase64: base64, mimeType: file.type }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "票据识别失败");
+      addTransaction(result.transaction);
+      setNotice(`票据已入账：${result.transaction.vendor} ${money.format(result.transaction.amount)}`);
+    } catch (error) { setNotice(error instanceof Error ? error.message : "票据识别失败"); }
+    finally { setParsing(false); }
   };
 
-  // Reset database back to seed template
-  const handleResetData = async () => {
-    if (!window.confirm("确定要重置账本数据吗？这将恢复初始示例交易。")) return;
-    setIsResetting(true);
-    try {
-      const response = await fetch("/api/transactions/reset", {
-        method: "POST",
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setTransactions(data.data);
-      }
-    } catch (err) {
-      console.error("Failed to reset database:", err);
-    } finally {
-      setIsResetting(false);
-    }
-  };
+  const stats = useMemo(() => {
+    const expense = transactions.filter((t) => t.type === "expense").reduce((sum, t) => sum + t.amount, 0);
+    const income = transactions.filter((t) => t.type === "income").reduce((sum, t) => sum + t.amount, 0);
+    const days = Array.from({ length: 7 }, (_, i) => { const d = new Date(); d.setDate(d.getDate() - (6 - i)); return d.toISOString().slice(0, 10); });
+    const daily = days.map((date) => transactions.filter((t) => t.type === "expense" && t.date === date).reduce((sum, t) => sum + t.amount, 0));
+    return { expense, income, balance: income - expense, daily, max: Math.max(...daily, 1), used: Math.min(100, Math.round((expense / budget) * 100)) };
+  }, [transactions, budget]);
+
+  const saveBudget = (value: number) => { const next = Math.max(1, value); setBudget(next); localStorage.setItem("monthly-budget", String(next)); setBudgetOpen(false); };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-16" id="app-root-container">
-      {/* Header Bar */}
-      <header className="bg-white/80 backdrop-blur-md border-b border-slate-200 sticky top-0 z-30 shadow-sm" id="header-bar">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 bg-indigo-600 rounded-2xl flex items-center justify-center text-white shadow-md shadow-indigo-100">
-              <Wallet className="w-5.5 h-5.5" />
-            </div>
-            <div>
-              <span className="text-lg font-bold tracking-tight text-slate-800 font-sans">
-                Fluxo Finance <span className="text-indigo-600 text-xs font-bold bg-indigo-50 px-2.5 py-0.5 rounded-full ml-1.5 select-none">AI 自动版</span>
-              </span>
-              <p className="text-xs text-slate-500">智能记账 · 自动同步</p>
-            </div>
+    <div className="app-shell">
+      <header className="topbar"><div><span className="eyebrow">7 月账本</span><h1>早上好</h1></div><button className="icon-button" aria-label="预算设置" onClick={() => setBudgetOpen(true)}><Settings2 /></button></header>
+      <main>
+        <section className="capture-card">
+          <div className="capture-status"><span><BellRing /> 自动收录已开启</span><i><Check /></i></div>
+          <h2>消息来了，账就记好了</h2>
+          <p>粘贴短信、微信或支付宝通知，AI 自动识别金额、商户和消费分类。</p>
+          <form onSubmit={parseMessage} className="message-form">
+            <label htmlFor="message">交易通知</label>
+            <textarea id="message" value={message} onChange={(e) => setMessage(e.target.value)} rows={3} />
+            <button className="primary-button" disabled={parsing}>{parsing ? <LoaderCircle className="spin" /> : <Sparkles />} 智能识别并入账</button>
+          </form>
+          <div className="capture-feedback"><span className="pulse" /><span>{notice}</span></div>
+          <div className="quick-actions">
+            <label className="quick-button"><Camera /><span>拍照识票</span><input type="file" accept="image/*" capture="environment" onChange={(e) => scanReceipt(e.target.files?.[0])} /></label>
+            <button className="quick-button" onClick={() => setMessage(demoMessage)}><MessageSquareText /><span>填入示例</span></button>
+            <button className="quick-button" onClick={() => document.getElementById("message")?.focus()}><Plus /><span>手动输入</span></button>
           </div>
+        </section>
 
-          <div className="flex items-center gap-3" id="header-controls">
-            {/* Live Sync Indicator from Bento Grid Design */}
-            <div className="flex items-center bg-green-100 text-green-700 px-3 py-1 rounded-full border border-green-200 shadow-xs">
-              <span className="w-2 h-2 bg-green-500 rounded-full mr-2 animate-pulse"></span>
-              <span className="text-xs font-semibold uppercase tracking-wider">系统已同步</span>
-            </div>
+        <section className="summary-grid">
+          <article><span>本月结余</span><strong>{money.format(stats.balance)}</strong><small>收入 {money.format(stats.income)}</small></article>
+          <article><span>预算使用</span><strong>{stats.used}%</strong><small>{money.format(stats.expense)} / {money.format(budget)}</small></article>
+        </section>
 
-            {/* Reset Seed Button */}
-            <button
-              onClick={handleResetData}
-              disabled={isResetting}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-2xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-800 text-xs font-bold cursor-pointer transition-all shadow-xs disabled:opacity-50"
-              title="恢复初始演示账目"
-              id="reset-ledger-btn"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isResetting ? "animate-spin" : ""}`} />
-              重置演示账本
-            </button>
-          </div>
-        </div>
-      </header>
+        <section className="surface budget-card">
+          <div className="section-heading"><div><span className="eyebrow">月度预算</span><h2>{stats.used < 80 ? "支出节奏良好" : "接近预算上限"}</h2></div><button onClick={() => setBudgetOpen(true)}>调整 <ChevronRight /></button></div>
+          <div className="progress"><i style={{ width: `${stats.used}%` }} /></div>
+        </section>
 
-      {/* Main Container */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6 sm:mt-8 space-y-6" id="main-content">
-        {/* Core Vision Explainer Widget */}
-        <div className="bg-gradient-to-br from-indigo-600 to-indigo-950 rounded-3xl p-6 sm:p-8 text-white relative overflow-hidden shadow-lg border border-indigo-700/30" id="vision-banner">
-          {/* Subtle light effects */}
-          <div className="absolute -right-20 -top-20 w-64 h-64 rounded-full bg-indigo-500/15 blur-3xl"></div>
-          <div className="absolute -left-20 -bottom-20 w-64 h-64 rounded-full bg-indigo-600/15 blur-3xl"></div>
+        <section className="surface chart-card">
+          <div className="section-heading"><div><span className="eyebrow">近 7 日</span><h2>支出趋势</h2></div><strong>{money.format(stats.daily.reduce((a, b) => a + b, 0))}</strong></div>
+          <div className="bars" aria-label="近七日支出柱状图">{stats.daily.map((value, index) => <div key={index}><i style={{ height: `${Math.max(8, (value / stats.max) * 100)}%` }} /><span>{["一","二","三","四","五","六","日"][index]}</span></div>)}</div>
+        </section>
 
-          <div className="relative z-10 space-y-4">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 text-indigo-100 border border-white/10 text-xs font-semibold">
-              <Sparkles className="w-3.5 h-3.5" />
-              真正的免手动记账新时代
-            </div>
-
-            <div className="space-y-2 max-w-2xl">
-              <h1 className="text-xl sm:text-3xl font-bold tracking-tight leading-snug">
-                告别繁琐手动！手机收到账单，后台 AI 直接入账
-              </h1>
-              <p className="text-indigo-100/90 text-xs sm:text-sm leading-relaxed">
-                传统的记账软件需要每一笔都手动输入，容易遗忘。<strong>AutoLedger</strong> 模拟了手机通知自动抓取服务：您在手机上收到的微信支付、支付宝或银行短信，AI 会立刻在后台完成金额识别、类型推导并自动划入预算分类中。您也可以直接对小票拍照或截屏，交由 AI 一键极速读取入账！
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-white/10" id="banner-features">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-white/10 flex items-center justify-center">
-                  <Smartphone className="w-4.5 h-4.5 text-indigo-300" />
-                </div>
-                <div>
-                  <div className="text-xs font-bold text-white">短信通知拦截入账</div>
-                  <div className="text-[10px] text-indigo-200">后台自动解析 0 手工</div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-white/10 flex items-center justify-center">
-                  <Camera className="w-4.5 h-4.5 text-indigo-300" />
-                </div>
-                <div>
-                  <div className="text-xs font-bold text-white">小票收据 AI 扫描</div>
-                  <div className="text-[10px] text-indigo-200">识别商品明细自动分类</div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-white/10 flex items-center justify-center">
-                  <TrendingUp className="w-4.5 h-4.5 text-indigo-300" />
-                </div>
-                <div>
-                  <div className="text-xs font-bold text-white">全智能消费统计看板</div>
-                  <div className="text-[10px] text-indigo-200">多维度预算超标预警</div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Bento Grid Application Layout */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" id="bento-layout">
-          {/* Left Column: Automated Input (Span 5) */}
-          <div className="lg:col-span-5 space-y-6" id="bento-left">
-            <IntakePortal onTransactionAdded={handleTransactionAdded} />
-
-            {/* Simulated Tips card with Bento style */}
-            <div className="bg-slate-800 text-slate-100 rounded-3xl p-5 flex gap-3 text-xs font-medium border border-slate-700/30 shadow-md" id="tips-banner">
-              <Info className="w-5 h-5 shrink-0 text-indigo-400 mt-0.5" />
-              <div className="space-y-1">
-                <span className="font-bold text-indigo-300 block">💡 极速体验指南</span>
-                <p className="text-slate-300 leading-relaxed">
-                  1. 在左上角<strong>【推送/短信模拟】</strong>中点击不同的模板，或直接编辑框中短信，再点击蓝色按钮模拟接收，账本会瞬间自动计入！
-                </p>
-                <p className="text-slate-300 leading-relaxed">
-                  2. 在<strong>【AI 小票扫描】</strong>中，点击预设的商品小票或上传真实的消费凭证，AI 将一键提取结构化数据。
-                </p>
-              </div>
-            </div>
-          </div>
-
-          {/* Right Column: Charts & Detailed Lists (Span 7) */}
-          <div className="lg:col-span-7 space-y-6" id="bento-right">
-            {/* Visual Analytics */}
-            <Analytics transactions={transactions} />
-
-            {/* Detailed History logs */}
-            <TransactionList
-              transactions={transactions}
-              onDeleteTransaction={handleDeleteTransaction}
-              onUpdateTransaction={handleUpdateTransaction}
-            />
-          </div>
-        </div>
+        <section className="surface transactions-card">
+          <div className="section-heading"><div><span className="eyebrow">自动归类</span><h2>最近账目</h2></div><span>{transactions.length} 笔</span></div>
+          {loading ? <div className="empty"><LoaderCircle className="spin" /> 正在同步账本</div> : transactions.length === 0 ? <div className="empty">还没有账目，先识别一条消息吧</div> : <div className="transaction-list">{transactions.slice(0, 6).map((tx) => <article key={tx.id}><div className={`tx-icon ${tx.type}`}><WalletCards /></div><div><strong>{tx.vendor || tx.category}</strong><span>{tx.category} · {sourceLabel[tx.source]}</span></div><b className={tx.type}>{tx.type === "expense" ? "-" : "+"}{money.format(tx.amount)}</b></article>)}</div>}
+        </section>
       </main>
+      <nav className="bottom-nav"><button className="active"><WalletCards /><span>账本</span></button><button onClick={() => document.getElementById("message")?.focus()}><Sparkles /><span>智能记账</span></button><button onClick={() => setBudgetOpen(true)}><Settings2 /><span>预算</span></button></nav>
+
+      {budgetOpen && <div className="modal-backdrop" onClick={() => setBudgetOpen(false)}><form className="budget-modal" onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); saveBudget(Number(new FormData(e.currentTarget).get("budget"))); }}><h2>设置月度预算</h2><p>预算只保存在你的设备上，可随时调整。</p><label>预算金额<input name="budget" type="number" defaultValue={budget} min="1" inputMode="decimal" /></label><button className="primary-button">保存预算</button></form></div>}
     </div>
   );
 }
