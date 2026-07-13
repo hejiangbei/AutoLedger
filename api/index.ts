@@ -1,4 +1,4 @@
-import { parseLocalTransaction, validateParsedTransaction } from "./transaction-parser";
+import { parseLocalTransaction, validateParsedTransaction } from "./transaction-parser.js";
 
 type Transaction = {
   id: string;
