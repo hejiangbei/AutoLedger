@@ -1,3 +1,5 @@
+import { parseLocalTransaction, validateParsedTransaction } from "./transaction-parser";
+
 type Transaction = {
   id: string;
   date: string;
@@ -70,14 +72,17 @@ async function analyzeWithDoubao(content: Array<Record<string, any>>) {
         { role: "user", content }
       ],
       temperature: 0.1
-    })
+    }),
+    signal: AbortSignal.timeout(12_000)
   });
   const result: any = await response.json();
   if (!response.ok) throw new Error(result?.error?.message || "豆包 API 调用失败");
   const outputText = result?.choices?.[0]?.message?.content;
   if (!outputText) throw new Error("豆包未返回可解析结果");
   const cleaned = String(outputText).replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
-  return JSON.parse(cleaned);
+  const parsed = validateParsedTransaction(JSON.parse(cleaned));
+  if (!parsed) throw new Error("豆包返回了无效交易数据");
+  return parsed;
 }
 
 function asTransaction(parsed: any, source: "sms" | "receipt", rawText?: string): Transaction {
@@ -132,14 +137,16 @@ export default async function handler(req: any, res: any) {
 
   if (path.endsWith("/api/parse-auto") && method === "POST") {
     if (!body.text || typeof body.text !== "string") return json(res, 400, { error: "请输入短信或通知内容" });
+    let parsed;
     try {
-      const parsed = await analyzeWithDoubao([{ type: "text", text: `请解析这条交易通知：${body.text}` }]);
-      const tx = asTransaction(parsed, "sms", body.text);
-      transactions.unshift(tx);
-      return json(res, 200, { success: true, transaction: tx });
-    } catch (error: any) {
-      return json(res, 502, { error: error.message || "豆包解析失败" });
+      parsed = await analyzeWithDoubao([{ type: "text", text: `请解析这条交易通知：${body.text}` }]);
+    } catch {
+      parsed = parseLocalTransaction(body.text);
     }
+    if (!parsed) return json(res, 422, { error: "无法从通知中可靠识别交易金额" });
+    const tx = asTransaction(parsed, "sms", body.text);
+    transactions.unshift(tx);
+    return json(res, 200, { success: true, transaction: tx });
   }
 
   if (path.endsWith("/api/parse-receipt") && method === "POST") {
